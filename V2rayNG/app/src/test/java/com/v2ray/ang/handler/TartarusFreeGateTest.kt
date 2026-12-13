@@ -19,6 +19,7 @@ class TartarusFreeGateTest {
         countryCode: String = "",
         ping: Int? = null,
         score: Int? = null,
+        isPublicRelay: Boolean = false,
     ) = TartarusPanelSync.FreeServer(
         id = id,
         name = name,
@@ -27,6 +28,7 @@ class TartarusFreeGateTest {
         ping = ping,
         score = score,
         proto = "UDP",
+        isPublicRelay = isPublicRelay,
     )
 
     @Test
@@ -127,6 +129,37 @@ class TartarusFreeGateTest {
         val ids = groups.flatMap { it.servers }.map { it.id }
         assertEquals(listOf("vg-109-68-187-94", "jp-1"), ids)
         assertEquals("vpn774748764", groups.flatMap { it.servers }.first().name)
+    }
+
+
+    @Test
+    fun individualVolunteerNodesRankAheadOfSharedPublicVpnRelays() {
+        val servers = listOf(
+            freeServer(
+                "relay",
+                "public-vpn-jp",
+                "Japan",
+                "JP",
+                ping = 5,
+                score = 2000,
+                isPublicRelay = true,
+            ),
+            freeServer(
+                "volunteer",
+                "jp-volunteer",
+                "Japan",
+                "JP",
+                ping = 120,
+                score = 900,
+            ),
+        )
+
+        val groups = TartarusFreeGate.groupFreeServers(servers, "", null)
+
+        assertEquals(
+            listOf("volunteer", "relay"),
+            groups.single().servers.map { it.id },
+        )
     }
 
     @Test
