@@ -256,7 +256,7 @@ object TartarusOpenVpn {
 
         val result = buildString {
             appendLine("script-security 0")
-            append(safeLines.joinToString("\\n").trimEnd())
+            append(safeLines.joinToString("\n").trimEnd())
             if (needsAuth) {
                 if (isNotEmpty()) appendLine()
                 append("auth-user-pass")
