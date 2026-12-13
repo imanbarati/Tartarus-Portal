@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.StringReader
+import java.util.Locale
 
 /**
  * Tartarus Portal: the OpenVPN engine for the FreeGate tab (free VPN Gate
@@ -187,17 +188,82 @@ object TartarusOpenVpn {
      * `auth-user-pass` line, or none at all, is returned unchanged.
      * Internal for unit tests.
      */
+    /**
+     * Sanitize a volunteer-supplied VPN Gate profile before it reaches the
+     * OpenVPN parser. This mirrors vpngate-auto-sub's security boundary:
+     * drop directives that execute commands, alter host routes, load
+     * external files, or open management/control channels. Inline key
+     * blocks remain intact. Always force script-security 0 as a second
+     * line of defense.
+     *
+     * VPN Gate's public default credentials are applied separately; an
+     * auth-user-pass path from a remote profile is never trusted.
+     */
     internal fun applyVpnGateAuth(ovpnText: String): Pair<String, Boolean> {
+        val forbidden = setOf(
+            "script-security", "up", "down", "route-up", "route-pre-down",
+            "ipchange", "learn-address", "plugin", "management",
+            "client-connect", "client-disconnect", "auth-user-pass-verify",
+            "tls-verify", "log", "log-append", "status", "writepid",
+            "daemon", "user", "group", "chroot", "cd", "ifconfig-up",
+            "ifconfig-down", "route", "route-gateway", "redirect-gateway",
+            "dhcp-option", "register-dns", "block-outside-dns", "service",
+            "setenv", "setenv-safe", "config", "askpass", "ca", "cert",
+            "key", "pkcs12", "secret", "crl-verify", "extra-certs", "dh",
+            "tls-auth", "tls-crypt",
+        )
+        val safeLines = mutableListOf<String>()
+        var inInlineBlock = false
         var needsAuth = false
-        val lines = ovpnText.lines().map { line ->
-            if (line.trimStart().startsWith("#auth-user-pass")) {
-                needsAuth = true
-                line.replaceFirst("#auth-user-pass", "auth-user-pass")
-            } else {
-                line
+
+        for (line in ovpnText.lines()) {
+            val trimmed = line.trim()
+            if (inInlineBlock) {
+                safeLines += line
+                if (trimmed.startsWith("</")) inInlineBlock = false
+                continue
             }
+            if (trimmed.startsWith("<") && !trimmed.startsWith("</")) {
+                inInlineBlock = true
+                safeLines += line
+                continue
+            }
+            if (trimmed.isEmpty()) {
+                safeLines += line
+                continue
+            }
+            if (trimmed.startsWith("#") || trimmed.startsWith(";")) {
+                val comment = trimmed.drop(1).trimStart()
+                if (comment.startsWith("auth-user-pass", ignoreCase = true)) {
+                    needsAuth = true
+                    continue
+                }
+                safeLines += line
+                continue
+            }
+
+            val directive = trimmed.split(Regex("\\s+"), limit = 2)
+                .firstOrNull().orEmpty().removePrefix("--").lowercase(Locale.US)
+            if (directive == "auth-user-pass") {
+                needsAuth = true
+                continue
+            }
+            if (directive in forbidden || directive.startsWith("management-")) {
+                continue
+            }
+            safeLines += line
         }
-        return lines.joinToString("\n") to needsAuth
+
+        val result = buildString {
+            appendLine("script-security 0")
+            append(safeLines.joinToString("\\n").trimEnd())
+            if (needsAuth) {
+                if (isNotEmpty()) appendLine()
+                append("auth-user-pass")
+            }
+            appendLine()
+        }
+        return result to needsAuth
     }
 
     /** Listens to the ics-openvpn status broadcasts. Idempotent. */
