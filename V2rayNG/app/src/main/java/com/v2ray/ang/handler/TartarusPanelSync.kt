@@ -12,6 +12,8 @@ import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.Locale
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.UUID
@@ -73,6 +75,11 @@ object TartarusPanelSync {
     /** One free server's .ovpn, fetched on demand for the OpenVPN engine. */
     const val PANEL_OVPN_URL = "https://tartarus.cv/api/vpngate/ovpn"
 
+    /** Official VPN Gate volunteer feed used by the vpngate-auto-sub project. */
+    const val VPNGATE_API_URL = "https://www.vpngate.net/api/iphone/"
+    val VPNGATE_DEFAULT_COUNTRIES: Set<String> = setOf("JP", "KR")
+    private const val VPNGATE_MAX_RESPONSE_CHARS = 12 * 1024 * 1024
+
     /** Presence heartbeat (online-users count; 5-minute TTL panel-side). */
     const val PANEL_HEARTBEAT_URL = "https://tartarus.cv/api/heartbeat"
 
@@ -105,6 +112,14 @@ object TartarusPanelSync {
          * demand ([fetchOvpnBase64]) when this is null.
          */
         val ovpnBase64: String? = null,
+        /** VPN Gate's public-vpn university relay is kept as a backup tier. */
+        val isPublicRelay: Boolean = false,
+        /** Advertised speed from the VPN Gate feed, bytes per second. */
+        val speed: Long? = null,
+        /** Advertised simultaneous VPN sessions. */
+        val sessions: Int? = null,
+        /** "panel" or "vpngate"; defaults to panel for old cached JSON. */
+        val source: String = "panel",
     )
 
     /**
@@ -240,17 +255,15 @@ object TartarusPanelSync {
         return try {
             val body = HttpUtil.getUrlContent(
                 UrlContentRequest(url = panelConfigUrl(storedLicenseCode()), timeout = 15000),
-            ) ?: return null
-            val config = JsonUtil.fromJsonSafe(body, PanelConfig::class.java) ?: return null
+            )
+            if (body.isNullOrBlank()) {
+                return refreshVpnGateOnly()
+            }
+            val config = JsonUtil.fromJsonSafe(body, PanelConfig::class.java)
+                ?: return refreshVpnGateOnly()
 
             ensureTartarusGroups()
 
-            // Premium: the panel serves each server's exact proxy URI in
-            // `uri`; import those lines verbatim through the existing batch
-            // import (replace the panel group with what the panel currently
-            // lists; the panel is the source of truth). Entries without a
-            // `uri` (raw sing-box JSON) fall back to the legacy outbound
-            // conversion below.
             val uriLines = config.premium.orEmpty()
                 .mapNotNull { entry -> premiumEntryToUriLine(entry) }
             val imported = if (uriLines.isNotEmpty()) {
@@ -260,30 +273,25 @@ object TartarusPanelSync {
                     append = false,
                 ).first
             } else {
-                // The panel lists no premium servers. Do not wipe a
-                // previously fetched list on an empty answer; the panel is
-                // simply empty (Matin has not pasted a server yet) and the
-                // cached servers stay until he adds one.
                 MmkvManager.decodeServerList(PANEL_GROUP_ID).size
             }
-
-            // Per-server panel options (FinalMask / ECH) land on the
-            // imported profiles; see applyPremiumOptions for the matching.
             applyPremiumOptions(config.premium.orEmpty())
 
-            // Free: cache the raw list on device so the FreeGate tab works
-            // offline; SoftEther connects to each entry's host.
-            val freeList = config.free.orEmpty()
-            MmkvManager.encodeTartarusFreeServers(JsonUtil.toJson(freeList))
+            // Keep the panel's curated FreeGate entries, but augment them
+            // with the live public volunteer pool from VPN Gate. When the
+            // public API is unavailable, retain the last good public pool.
+            val panelFree = parseFreeServers(JsonUtil.toJson(config.free.orEmpty()))
+            val livePublic = fetchVpnGateServers()
+            val oldPublic = cachedFreeServers().filter { it.source == "vpngate" }
+            val mergedFree = mergeFreeServers(panelFree, livePublic ?: oldPublic)
+            if (mergedFree.isNotEmpty()) {
+                MmkvManager.encodeTartarusFreeServers(JsonUtil.toJson(mergedFree))
+            }
 
-            // App remote-config: cache it so Settings can use the panel's
-            // links offline and without an app update. Only overwrite when
-            // the panel sent one; an absent block leaves the last value.
             config.app_config?.let {
                 MmkvManager.encodeTartarusAppConfig(JsonUtil.toJson(it))
             }
 
-            // License verdict + online count + remote-config for the UI.
             val license = config.license ?: LicenseStatus()
             MmkvManager.encodeTartarusLicenseStatus(JsonUtil.toJson(license))
             _status.value = PanelStatus(
@@ -293,14 +301,256 @@ object TartarusPanelSync {
                     ?: _status.value.appConfig,
             )
 
-            PanelSyncResult(premiumImported = imported, freeCount = freeList.size)
+            PanelSyncResult(premiumImported = imported, freeCount = mergedFree.size)
         } catch (e: Exception) {
             LogUtil.e(AppConfig.TAG, "TartarusPanelSync: panel refresh failed", e)
+            // VPN Gate is an independent public source. A panel outage must
+            // not hide a successful live public-feed refresh.
+            refreshVpnGateOnly()
+        }
+    }
+
+    /**
+     * Refresh the public volunteer feed without requiring the Tartarus
+     * admin panel. Used as a fallback when the panel is unavailable and
+     * exposed for a manual refresh action in future UI revisions.
+     *
+     * Empty/malformed/failed responses never replace the last good cache.
+     */
+    fun refreshVpnGateServers(countries: Set<String> = VPNGATE_DEFAULT_COUNTRIES): Int? {
+        val live = try {
+            fetchVpnGateServers(countries)
+        } catch (e: Exception) {
+            LogUtil.w("TartarusPanelSync", "VPN Gate refresh failed: ${e.message}")
+            null
+        } ?: return null
+        if (live.isEmpty()) return null
+        val cachedPanel = cachedFreeServers().filter { it.source != "vpngate" }
+        val merged = mergeFreeServers(cachedPanel, live)
+        if (merged.isEmpty()) return null
+        MmkvManager.encodeTartarusFreeServers(JsonUtil.toJson(merged))
+        return merged.size
+    }
+
+    private fun refreshVpnGateOnly(): PanelSyncResult? {
+        val count = refreshVpnGateServers() ?: return null
+        return PanelSyncResult(
+            premiumImported = MmkvManager.decodeServerList(PANEL_GROUP_ID).size,
+            freeCount = count,
+        )
+    }
+
+    /** Fetch the official VPN Gate CSV over HTTPS. Null means "keep cache". */
+    private fun fetchVpnGateServers(
+        countries: Set<String> = VPNGATE_DEFAULT_COUNTRIES,
+    ): List<FreeServer>? {
+        return try {
+            val request = Request.Builder()
+                .url(VPNGATE_API_URL)
+                .header("User-Agent", "Tartarus-Portal/VPNGate")
+                .header("Accept", "text/csv,text/plain;q=0.9,*/*;q=0.1")
+                .get()
+                .build()
+            val client = OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .callTimeout(25, TimeUnit.SECONDS)
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val raw = response.body?.string() ?: return null
+                if (raw.length > VPNGATE_MAX_RESPONSE_CHARS) return null
+                val parsed = parseVpnGateCsv(raw, countries)
+                parsed.takeIf { it.isNotEmpty() }
+            }
+        } catch (e: Exception) {
+            LogUtil.w("TartarusPanelSync", "VPN Gate CSV fetch failed: ${e.javaClass.simpleName}")
             null
         }
     }
 
-    /** The free servers cached on device (from the last successful fetch). */
+    /**
+     * Parse VPN Gate's documented /api/iphone CSV. This is the mobile
+     * counterpart of vpngate-auto-sub's fetch -> country filter -> score
+     * rank -> dedupe pipeline. The default pool is JP+KR; callers may
+     * request extra countries. public-vpn university relays are retained
+     * but marked as backup so ordinary volunteer hosts rank ahead.
+     *
+     * Untrusted rows are bounded and validated: require a public IPv4
+     * address, a two-letter country code, a plausible host name, and a
+     * decodable OpenVPN profile with a remote endpoint. No shell/config
+     * directives are executed during import.
+     */
+    internal fun parseVpnGateCsv(
+        raw: String,
+        countries: Set<String> = VPNGATE_DEFAULT_COUNTRIES,
+    ): List<FreeServer> {
+        val headerStart = raw.indexOf("#HostName,")
+        if (headerStart < 0) return emptyList()
+        val rows = parseCsvRecords(raw.substring(headerStart + 1))
+        if (rows.size < 2) return emptyList()
+        val headers = rows.first().map { it.trim() }
+        val index = headers.withIndex().associate { it.value to it.index }
+        fun field(row: List<String>, name: String): String =
+            index[name]?.let { row.getOrNull(it)?.trim().orEmpty() }.orEmpty()
+
+        val allowed = countries.map { it.trim().uppercase(Locale.US) }
+            .filter { it.matches(Regex("[A-Z]{2}")) }.toSet()
+        if (allowed.isEmpty()) return emptyList()
+
+        val byIp = LinkedHashMap<String, FreeServer>()
+        for (row in rows.drop(1)) {
+            val ip = field(row, "IP")
+            if (!isPublicIpv4(ip)) continue
+            val code = field(row, "CountryShort").uppercase(Locale.US)
+            if (code !in allowed) continue
+            val hostName = field(row, "HostName")
+            if (!hostName.matches(Regex("[A-Za-z0-9._-]{1,253}"))) continue
+            val country = field(row, "CountryLong").takeIf { it.isNotBlank() } ?: code
+            val encoded = field(row, "OpenVPN_ConfigData_Base64")
+                .replace("\\s".toRegex(), "")
+            if (encoded.isBlank() || encoded.length > 2_000_000) continue
+            val profile = try {
+                String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_8)
+            } catch (_: IllegalArgumentException) {
+                continue
+            }
+            val remote = Regex("^remote\\s+([^\\s]+)\\s+(\\d+)", RegexOption.MULTILINE)
+                .find(profile) ?: continue
+            val remoteHost = remote.groupValues[1]
+            val remotePort = remote.groupValues[2].toIntOrNull() ?: continue
+            if (!isSafeVpnHost(remoteHost) || remotePort !in 1..65535) continue
+            if (!profile.contains("<ca>", ignoreCase = true) ||
+                !profile.contains("client", ignoreCase = true)
+            ) continue
+
+            val score = field(row, "Score").toIntOrNull()
+            val ping = field(row, "Ping").toIntOrNull()?.takeIf { it >= 0 }
+            val speed = field(row, "Speed").toLongOrNull()?.takeIf { it >= 0 }
+            val sessions = field(row, "NumVpnSessions").toIntOrNull()?.takeIf { it >= 0 }
+            val proto = Regex("^proto\\s+(\\w+)", RegexOption.MULTILINE)
+                .find(profile)?.groupValues?.get(1)?.lowercase(Locale.US) ?: "tcp"
+            val publicRelay = hostName.startsWith("public-vpn", ignoreCase = true)
+            val item = FreeServer(
+                id = "vpngate-${stableId(ip)}",
+                host = ip,
+                name = hostName,
+                country = country,
+                countryCode = code,
+                ping = ping,
+                score = score,
+                proto = proto,
+                ovpnBase64 = encoded,
+                isPublicRelay = publicRelay,
+                speed = speed,
+                sessions = sessions,
+                source = "vpngate",
+            )
+            val previous = byIp[ip]
+            if (previous == null || (item.score ?: Int.MIN_VALUE) > (previous.score ?: Int.MIN_VALUE)) {
+                byIp[ip] = item
+            }
+        }
+        // Match vpngate-auto-sub: prefer volunteer residential hosts; the
+        // shared public-vpn relay tier remains visible as a fallback.
+        return byIp.values.sortedWith(
+            compareBy<FreeServer> { it.isPublicRelay }
+                .thenByDescending { it.score ?: Int.MIN_VALUE }
+                .thenByDescending { it.speed ?: Long.MIN_VALUE }
+                .thenBy { it.ping ?: Int.MAX_VALUE }
+                .thenBy { it.name },
+        )
+    }
+
+    /** RFC-4180 CSV reader (quoted commas, escaped quotes and CRLF). */
+    internal fun parseCsvRecords(csv: String): List<List<String>> {
+        val records = mutableListOf<List<String>>()
+        var row = mutableListOf<String>()
+        val cell = StringBuilder()
+        var quoted = false
+        var i = 0
+        while (i < csv.length) {
+            val ch = csv[i]
+            when {
+                ch == '"' && quoted && i + 1 < csv.length && csv[i + 1] == '"' -> {
+                    cell.append('"')
+                    i++
+                }
+                ch == '"' -> quoted = !quoted
+                ch == ',' && !quoted -> {
+                    row.add(cell.toString())
+                    cell.setLength(0)
+                }
+                (ch == '\\n' || ch == '\\r') && !quoted -> {
+                    if (ch == '\\r' && i + 1 < csv.length && csv[i + 1] == '\\n') i++
+                    row.add(cell.toString())
+                    cell.setLength(0)
+                    if (row.any { it.isNotEmpty() }) records.add(row)
+                    row = mutableListOf()
+                    if (records.size >= 10000) return records
+                }
+                else -> cell.append(ch)
+            }
+            i++
+        }
+        if (cell.isNotEmpty() || row.isNotEmpty()) {
+            row.add(cell.toString())
+            if (row.any { it.isNotEmpty() }) records.add(row)
+        }
+        return records
+    }
+
+    private fun isPublicIpv4(value: String): Boolean {
+        val octets = value.split('.')
+        if (octets.size != 4) return false
+        val nums = octets.map { it.toIntOrNull() ?: return false }
+        if (nums.any { it !in 0..255 }) return false
+        if (nums[0] == 0 || nums[0] == 10 || nums[0] == 127 || nums[0] >= 224) return false
+        if (nums[0] == 169 && nums[1] == 254) return false
+        if (nums[0] == 172 && nums[1] in 16..31) return false
+        if (nums[0] == 192 && nums[1] == 168) return false
+        if (nums[0] == 100 && nums[1] in 64..127) return false
+        return true
+    }
+
+    private fun isSafeVpnHost(value: String): Boolean =
+        value.length <= 253 && value.matches(Regex("[A-Za-z0-9.-]+")) &&
+            !value.startsWith(".") && !value.endsWith(".") && !value.contains("..")
+
+    private fun stableId(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(StandardCharsets.UTF_8))
+        return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Merge curated panel servers and live VPN Gate records. Prefer a live
+     * record when the same host is present in both sources, but preserve a
+     * cached .ovpn config when the live metadata row has no config.
+     */
+    internal fun mergeFreeServers(
+        panelServers: List<FreeServer>,
+        publicServers: List<FreeServer>,
+    ): List<FreeServer> {
+        val merged = LinkedHashMap<String, FreeServer>()
+        for (server in panelServers + publicServers) {
+            val key = (server.host?.takeIf { it.isNotBlank() } ?: server.id).lowercase(Locale.US)
+            val previous = merged[key]
+            if (previous == null) {
+                merged[key] = server
+            } else {
+                val preferred = if (server.source == "vpngate") server else previous
+                merged[key] = preferred.copy(
+                    host = preferred.host ?: previous.host ?: server.host,
+                    ovpnBase64 = server.ovpnBase64 ?: previous.ovpnBase64,
+                    source = if (preferred.source == "vpngate" || previous.source == "vpngate") "vpngate" else "panel",
+                )
+            }
+        }
+        return merged.values.toList()
+    }
+
+    /** Cached free servers on device (panel + public VPN Gate sources). */
     fun cachedFreeServers(): List<FreeServer> {
         val json = MmkvManager.decodeTartarusFreeServers() ?: return emptyList()
         return parseFreeServers(json)
@@ -534,6 +784,10 @@ object TartarusPanelSync {
                 score = obj.getInt("score"),
                 proto = obj.getString("ovpn_proto"),
                 ovpnBase64 = obj.getString("ovpn_base64"),
+                isPublicRelay = obj.getBool("is_public_relay") ?: false,
+                speed = obj.getLong("speed"),
+                sessions = obj.getInt("sessions"),
+                source = obj.getString("source") ?: "panel",
             )
         }
     }
@@ -729,6 +983,13 @@ object TartarusPanelSync {
         if (!element.isJsonPrimitive) return null
         val primitive = element.asJsonPrimitive
         return if (primitive.isNumber) primitive.asInt else null
+    }
+
+    private fun JsonObject.getLong(key: String): Long? {
+        val element = get(key) ?: return null
+        if (!element.isJsonPrimitive) return null
+        val primitive = element.asJsonPrimitive
+        return if (primitive.isNumber) primitive.asLong else null
     }
 
     private fun JsonObject.getBool(key: String): Boolean? {
