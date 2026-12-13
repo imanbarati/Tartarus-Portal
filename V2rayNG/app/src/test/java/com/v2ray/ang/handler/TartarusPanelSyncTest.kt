@@ -391,4 +391,126 @@ class TartarusPanelSyncTest {
         assertNull(TartarusPanelSync.parseOvpnResponse("""{"error":"server not found"}"""))
         assertNull(TartarusPanelSync.parseOvpnResponse("not json"))
     }
+
+    private fun encodedVpnGateProfile(remote: String): String {
+        val text = """
+            client
+            dev tun
+            proto tcp
+            remote $remote 443
+            <ca>
+            synthetic-ca
+            </ca>
+        """.trimIndent()
+        return java.util.Base64.getEncoder().encodeToString(text.toByteArray())
+    }
+
+    @Test
+    fun parsesOfficialVpnGateCsvIntoJpKrPoolsAndKeepsSharedRelaysAsBackup() {
+        val jp = encodedVpnGateProfile("1.2.3.4")
+        val kr = encodedVpnGateProfile("8.8.8.8")
+        val relay = encodedVpnGateProfile("9.9.9.9")
+        val csv = listOf(
+            "#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,OpenVPN_ConfigData_Base64",
+            "jp-volunteer,1.2.3.4,1000,50,1000000,Japan,JP,10,$jp",
+            "kr-volunteer,8.8.8.8,900,60,900000,Republic of Korea,KR,8,$kr",
+            // Higher advertised ping, but a shared public-vpn relay must
+            // remain below individual volunteer hosts in the FreeGate UI.
+            "public-vpn-jp,9.9.9.9,800,1,700000,Japan,JP,500,$relay",
+            // Duplicate physical IP: keep only its highest-score record.
+            "jp-duplicate,1.2.3.4,100,10,2000000,Japan,JP,2,$jp",
+            // Outside the default JP+KR pool.
+            "us-volunteer,4.4.4.4,2000,5,3000000,United States,US,1,$jp",
+            // Non-public address must never be shown as an exit candidate.
+            "private-node,192.168.1.10,3000,1,3000000,Japan,JP,1,$jp",
+        ).joinToString("\n")
+
+        val servers = TartarusPanelSync.parseVpnGateCsv(csv)
+
+        assertEquals(3, servers.size)
+        assertEquals(
+            listOf("jp-volunteer", "kr-volunteer", "public-vpn-jp"),
+            servers.map { it.name },
+        )
+        assertTrue(servers.all { it.source == "vpngate" })
+        assertEquals("JP", servers[0].countryCode)
+        assertEquals(1_000_000L, servers[0].speed)
+        assertEquals(10, servers[0].sessions)
+        assertFalse(servers[0].isPublicRelay)
+        assertTrue(servers.last().isPublicRelay)
+        assertEquals("9.9.9.9", servers.last().host)
+        assertEquals("tcp", servers[0].proto)
+        assertTrue(servers[0].ovpnBase64!!.isNotBlank())
+    }
+
+    @Test
+    fun vpnGateCsvReaderHandlesQuotedCommasAndCrLf() {
+        val rows = TartarusPanelSync.parseCsvRecords(
+            "HostName,Operator\r\n" +
+                "node-1,\"Example, Inc.\"\r\n",
+        )
+        assertEquals(2, rows.size)
+        assertEquals(listOf("node-1", "Example, Inc."), rows[1])
+    }
+
+    @Test
+    fun vpnGateCsvRejectsMalformedProfilesAndEmptyCountrySelection() {
+        val csv = listOf(
+            "#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,OpenVPN_ConfigData_Base64",
+            "bad-profile,1.2.3.4,100,50,1000,Japan,JP,1,not-base64",
+        ).joinToString("\n")
+        assertTrue(TartarusPanelSync.parseVpnGateCsv(csv).isEmpty())
+        assertTrue(TartarusPanelSync.parseVpnGateCsv(csv, emptySet()).isEmpty())
+        assertTrue(TartarusPanelSync.parseVpnGateCsv("not a VPN Gate CSV").isEmpty())
+    }
+
+    @Test
+    fun publicFeedMergeDeduplicatesByIpAndKeepsTheLiveOpenVpnProfile() {
+        val panel = TartarusPanelSync.FreeServer(
+            id = "panel-1",
+            host = "1.2.3.4",
+            name = "Curated Japan",
+            country = "Japan",
+            countryCode = "JP",
+            ping = 70,
+            score = 10,
+            proto = "tcp",
+            source = "panel",
+        )
+        val public = panel.copy(
+            id = "vpngate-1",
+            name = "jp-volunteer",
+            ovpnBase64 = "Y2xpZW50Cg==",
+            source = "vpngate",
+            speed = 1000,
+        )
+
+        val merged = TartarusPanelSync.mergeFreeServers(listOf(panel), listOf(public))
+
+        assertEquals(1, merged.size)
+        assertEquals("vpngate", merged.single().source)
+        assertEquals("Y2xpZW50Cg==", merged.single().ovpnBase64)
+        assertEquals("1.2.3.4", merged.single().host)
+    }
+
+
+    @Test
+    fun rejectsReservedAddressesAndMismatchedOpenVpnEndpoints() {
+        val valid = encodedVpnGateProfile("1.2.3.4")
+        val mismatched = encodedVpnGateProfile("127.0.0.1")
+        val csv = listOf(
+            "#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,OpenVPN_ConfigData_Base64",
+            "valid-node,1.2.3.4,1000,50,1000000,Japan,JP,10,$valid",
+            "documentation-node,203.0.113.10,900,60,900000,Japan,JP,8,$valid",
+            "benchmark-node,198.18.0.1,800,70,800000,Japan,JP,7,$valid",
+            "mismatched-node,8.8.8.8,700,80,700000,Japan,JP,6,$mismatched",
+        ).joinToString("\n")
+
+        val servers = TartarusPanelSync.parseVpnGateCsv(csv)
+
+        assertEquals(1, servers.size)
+        assertEquals("valid-node", servers.single().name)
+        assertEquals("1.2.3.4", servers.single().host)
+    }
+
 }

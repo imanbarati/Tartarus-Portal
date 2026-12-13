@@ -110,7 +110,14 @@ object TartarusFreeGate {
             FreeGateCountryGroup(
                 country = list.firstOrNull()?.country?.takeIf { it.isNotBlank() } ?: code,
                 countryCode = code,
-                servers = list.sortedBy { it.ping ?: Int.MAX_VALUE },
+                // The Auto Sub policy keeps ordinary volunteer hosts ahead of the
+                // shared public-vpn relay tier; within each tier use the
+                // best measured latency first.
+                servers = list.sortedWith(
+                    compareBy<TartarusPanelSync.FreeServer> { it.isPublicRelay }
+                        .thenBy { it.ping ?: Int.MAX_VALUE }
+                        .thenByDescending { it.score ?: Int.MIN_VALUE },
+                ),
             )
         }.sortedWith(
             compareBy<FreeGateCountryGroup> { it.servers.firstOrNull()?.ping ?: Int.MAX_VALUE }

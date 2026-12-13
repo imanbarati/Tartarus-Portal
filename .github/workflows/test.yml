@@ -4,9 +4,12 @@ on:
   push:
     branches:
       - master
+      - my-releases
+      - integration/vpngate-auto-sub
   pull_request:
     branches:
       - master
+      - my-releases
   workflow_dispatch:
 
 permissions:
