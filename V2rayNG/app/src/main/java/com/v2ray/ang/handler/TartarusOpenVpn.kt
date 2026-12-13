@@ -206,7 +206,7 @@ object TartarusOpenVpn {
             "client-connect", "client-disconnect", "auth-user-pass-verify",
             "tls-verify", "log", "log-append", "status", "writepid",
             "daemon", "user", "group", "chroot", "cd", "ifconfig-up",
-            "ifconfig-down", "route", "route-gateway", "redirect-gateway",
+            "ifconfig-down", "route", "route-gateway",
             "dhcp-option", "register-dns", "block-outside-dns", "service",
             "setenv", "setenv-safe", "config", "askpass", "ca", "cert",
             "key", "pkcs12", "secret", "crl-verify", "extra-certs", "dh",
@@ -246,6 +246,18 @@ object TartarusOpenVpn {
                 .firstOrNull().orEmpty().removePrefix("--").lowercase(Locale.US)
             if (directive == "auth-user-pass") {
                 needsAuth = true
+                continue
+            }
+            if (directive == "redirect-gateway") {
+                // VPN Gate's OpenVPN fallback needs the default route to
+                // traverse the tunnel. Only the safe def1 form is accepted;
+                // arbitrary gateway/network options from volunteer profiles
+                // are discarded.
+                val options = trimmed.split(Regex("\\s+")).drop(1)
+                val safeOptions = options.filter { it in setOf("def1", "bypass-dhcp", "bypass-dns") }
+                if ("def1" in safeOptions) {
+                    safeLines += "redirect-gateway " + safeOptions.distinct().joinToString(" ")
+                }
                 continue
             }
             if (directive in forbidden || directive.startsWith("management-")) {
