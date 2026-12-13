@@ -82,7 +82,8 @@ class TartarusOpenVpnTest {
             plugin /tmp/volunteer-plugin.so
             management 127.0.0.1 5555
             route 1.2.3.4 255.255.255.255
-            redirect-gateway
+            redirect-gateway def1 bypass-dhcp
+            redirect-gateway def1 net_gateway
             remote example.org 443
             <ca>
             synthetic-certificate
@@ -96,11 +97,12 @@ class TartarusOpenVpnTest {
         assertTrue(effective.startsWith("script-security 0\n"))
         assertTrue(effective.contains("<ca>\nsynthetic-certificate\n</ca>"))
         assertTrue(effective.contains("remote example.org 443"))
+        assertTrue(effective.contains("redirect-gateway def1 bypass-dhcp"))
+        assertTrue(!effective.contains("net_gateway"), "unsafe redirect options must be removed")
         assertTrue(!effective.contains("script-security 2"))
         assertTrue(!effective.contains("volunteer-script"))
         assertTrue(!effective.contains("plugin"))
         assertTrue(!effective.contains("management"))
-        assertTrue(!effective.contains("redirect-gateway"))
         assertTrue(!effective.contains("route 1.2.3.4"))
     }
 
