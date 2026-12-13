@@ -88,6 +88,10 @@ class TartarusOpenVpnTest {
             <ca>
             synthetic-certificate
             </ca>
+            <connection>
+            plugin /tmp/hidden-plugin.so
+            management 127.0.0.1 5555
+            </connection>
             #auth-user-pass
         """.trimIndent()
 
@@ -96,6 +100,9 @@ class TartarusOpenVpnTest {
         assertTrue(needsAuth)
         assertTrue(effective.startsWith("script-security 0\n"))
         assertTrue(effective.contains("<ca>\nsynthetic-certificate\n</ca>"))
+        assertTrue(!effective.contains("<connection>"))
+        assertTrue(!effective.contains("hidden-plugin"))
+        assertTrue(!effective.contains("management"))
         assertTrue(effective.contains("remote example.org 443"))
         assertTrue(effective.contains("redirect-gateway def1 bypass-dhcp"))
         assertTrue(!effective.contains("net_gateway"), "unsafe redirect options must be removed")
