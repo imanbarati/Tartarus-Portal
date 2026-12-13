@@ -481,8 +481,8 @@ object TartarusPanelSync {
                     row.add(cell.toString())
                     cell.setLength(0)
                 }
-                (ch == '\\n' || ch == '\\r') && !quoted -> {
-                    if (ch == '\\r' && i + 1 < csv.length && csv[i + 1] == '\\n') i++
+                (ch == '\n' || ch == '\r') && !quoted -> {
+                    if (ch == '\r' && i + 1 < csv.length && csv[i + 1] == '\n') i++
                     row.add(cell.toString())
                     cell.setLength(0)
                     if (row.any { it.isNotEmpty() }) records.add(row)
