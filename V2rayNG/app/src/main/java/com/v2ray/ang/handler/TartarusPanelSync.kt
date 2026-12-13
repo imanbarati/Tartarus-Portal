@@ -420,6 +420,15 @@ object TartarusPanelSync {
             val remoteHost = remote.groupValues[1]
             val remotePort = remote.groupValues[2].toIntOrNull() ?: continue
             if (!isSafeVpnHost(remoteHost) || remotePort !in 1..65535) continue
+            // The profile endpoint must match the feed row's advertised IP
+            // or hostname. Do not let a valid row smuggle an unrelated LAN,
+            // loopback or arbitrary third-party endpoint into the VPN client.
+            if (!remoteHost.equals(ip, ignoreCase = true) &&
+                !remoteHost.equals(hostName, ignoreCase = true)
+            ) continue
+            if (remoteHost.contains('.') && remoteHost.all { it.isDigit() || it == '.' } &&
+                !isPublicIpv4(remoteHost)
+            ) continue
             if (!profile.contains("<ca>", ignoreCase = true) ||
                 !profile.contains("client", ignoreCase = true)
             ) continue
@@ -510,6 +519,14 @@ object TartarusPanelSync {
         if (nums[0] == 172 && nums[1] in 16..31) return false
         if (nums[0] == 192 && nums[1] == 168) return false
         if (nums[0] == 100 && nums[1] in 64..127) return false
+        // Documentation, benchmarking, protocol-assignment and other
+        // special-purpose blocks are not public VPN exits.
+        if (nums[0] == 192 && nums[1] == 0 && nums[2] == 0) return false
+        if (nums[0] == 192 && nums[1] == 0 && nums[2] == 2) return false
+        if (nums[0] == 192 && nums[1] == 88 && nums[2] == 99) return false
+        if (nums[0] == 198 && nums[1] in 18..19) return false
+        if (nums[0] == 198 && nums[1] == 51 && nums[2] == 100) return false
+        if (nums[0] == 203 && nums[1] == 0 && nums[2] == 113) return false
         return true
     }
 
