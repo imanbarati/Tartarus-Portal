@@ -493,4 +493,24 @@ class TartarusPanelSyncTest {
         assertEquals("1.2.3.4", merged.single().host)
     }
 
+
+    @Test
+    fun rejectsReservedAddressesAndMismatchedOpenVpnEndpoints() {
+        val valid = encodedVpnGateProfile("1.2.3.4")
+        val mismatched = encodedVpnGateProfile("127.0.0.1")
+        val csv = listOf(
+            "#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,OpenVPN_ConfigData_Base64",
+            "valid-node,1.2.3.4,1000,50,1000000,Japan,JP,10,$valid",
+            "documentation-node,203.0.113.10,900,60,900000,Japan,JP,8,$valid",
+            "benchmark-node,198.18.0.1,800,70,800000,Japan,JP,7,$valid",
+            "mismatched-node,8.8.8.8,700,80,700000,Japan,JP,6,$mismatched",
+        ).joinToString("\n")
+
+        val servers = TartarusPanelSync.parseVpnGateCsv(csv)
+
+        assertEquals(1, servers.size)
+        assertEquals("valid-node", servers.single().name)
+        assertEquals("1.2.3.4", servers.single().host)
+    }
+
 }
