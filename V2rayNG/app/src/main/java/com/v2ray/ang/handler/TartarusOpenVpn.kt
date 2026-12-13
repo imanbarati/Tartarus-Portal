@@ -213,19 +213,36 @@ object TartarusOpenVpn {
             "tls-auth", "tls-crypt",
         )
         val safeLines = mutableListOf<String>()
-        var inInlineBlock = false
+        val allowedInlineTags = setOf("ca", "cert", "key", "tls-auth", "tls-crypt", "extra-certs", "dh")
+        var preserveInlineTag: String? = null
+        var discardInlineTag: String? = null
         var needsAuth = false
 
         for (line in ovpnText.lines()) {
             val trimmed = line.trim()
-            if (inInlineBlock) {
+            if (preserveInlineTag != null) {
                 safeLines += line
-                if (trimmed.startsWith("</")) inInlineBlock = false
+                if (trimmed.equals("</$preserveInlineTag>", ignoreCase = true)) preserveInlineTag = null
                 continue
             }
-            if (trimmed.startsWith("<") && !trimmed.startsWith("</")) {
-                inInlineBlock = true
-                safeLines += line
+            if (discardInlineTag != null) {
+                if (trimmed.equals("</$discardInlineTag>", ignoreCase = true)) discardInlineTag = null
+                continue
+            }
+            val openingTag = Regex("^<([A-Za-z0-9_-]+)>$").matchEntire(trimmed)
+            if (openingTag != null) {
+                val tag = openingTag.groupValues[1].lowercase(Locale.US)
+                if (tag in allowedInlineTags) {
+                    preserveInlineTag = tag
+                    safeLines += line
+                } else {
+                    discardInlineTag = tag
+                }
+                continue
+            }
+            if (trimmed.startsWith("<") || trimmed.startsWith("</")) {
+                // Unknown or malformed OpenVPN XML-like block markers are
+                // discarded rather than passed through to the config parser.
                 continue
             }
             if (trimmed.isEmpty()) {
