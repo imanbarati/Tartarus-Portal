@@ -12,6 +12,9 @@ on:
       # my-releases is the working branch the private repo builds from;
       # a push there starts a build, so no manual dispatch is needed.
       - my-releases
+  pull_request:
+    branches:
+      - my-releases
 
 permissions:
   contents: read
@@ -359,7 +362,7 @@ jobs:
     # prerelease per versionName (tag v<version>); re-runs overwrite
     # the asset via --clobber.
     - name: Publish arm64-v8a APK to GitHub Release
-      if: ${{ success() }}
+      if: ${{ success() && github.event_name != 'pull_request' }}
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
